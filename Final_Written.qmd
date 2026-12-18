@@ -1,0 +1,426 @@
+---
+title: "Predicting Bouldering Grades using Statistical Learning"
+author: "Will Kraus"
+format:
+  pdf:
+    fontsize: 12pt
+    fig-align: center
+    mathspec: true
+    geometry:
+      - inner=1.5cm
+      - outer=1.5cm
+      - top=2.5cm
+      - bottom=2.5cm
+    include-in-header: 
+      text: |
+        \usepackage{fancyhdr, lastpage, framed, caption, xcolor, setspace, multirow, tabularray, framed, booktabs}
+        \pagestyle{fancy}
+        \fancyhead[L]{STAT 201}
+        <!-- \fancyhead[R]{M. Winder} -->
+        \captionsetup[figure]{labelformat=empty}
+editor: source
+---
+
+
+
+\doublespacing
+
+
+
+## Introduction
+
+In bouldering, individual boulder problems are graded by how difficult they are. There are multiple grading scales but the general gist is that the higher the number, the harder the grade. Many boulderers are focused on progression, particularly their trajectory towards climbing harder boulders. As an avid boulderer, I have often wondered how hard I will climb in the next few years. Climbing progression is such a fickle thing with many climbers having better years than others but usually with a general upwards trajectory. I wanted to see if I could use the statistical learning techniques I learned in STAT 218 to see if I could create a model to predict how hard someone will climb in the next year based on their previous climbs among other variables.
+
+Looking into where I could source the data, I turned to a readily available scraped from 8a.nu on kaggle. Sadly, this dataset had quite a few issues with it. It was only about sport climbing routes and each row was for a climber. The variables were mostly identifier variables like age, sex, and nationality. Some interesting variables that could be used were years climbing and mean climbing grade, but the predictor variable would have to be that climber’s maximum grade of all time. I wanted to see if I could get a dataset that better fit my research question, so my professor and I webscaped 8a.nu ourselves to create a dataset containing variables more suited to predicting the maximum difficulty a boulderer will climb in the next year.
+
+
+
+## The Dataset
+
+With the data that my professor and I were able to webscrape from 8a.nu, I cleaned up the data into a tidy dataset with the observational units being climber-year pairings. Each pairing had the climber’s top 10 climbs in terms of 8a score (rounded down to the nearest 50 point interval to account for slight differences in how 8a calculates score), total 8a score for that year, number of climbs logged that year (up to 10 climbs), and the number of climbs of that maximum difficulty (up to 10 climbs) logged that year. The next year’s hardest climb and previous year’s hardest climb (if applicable) were also included to have the response variable and to create a predictor variable called “improvement” which is the difference between that year’s hardest climb and the previous year’s hardest climb. 
+
+```{r tidying_data, include = F}
+library(tidyverse)
+library(caret)
+library(dendextend)
+library(factoextra)
+library(mice)
+library(ranger)
+
+climb <- read.csv("8a_all_climbers_trends_partial.csv")
+
+#get only boulders
+boulders <- climb |>
+  filter(trend_source == "Bouldering Trend")
+
+
+#change today to 2026 and standardize scores
+boulders_clean <- boulders |>
+  mutate(
+    year = if_else(year == "today", "2026", year),
+    year = as.integer(year),
+    score = floor(score / 50) * 50
+  )
+
+#rank each climb in the year to get column names
+boulders_ranked <- boulders_clean |>
+  group_by(climber_slug, year) |>
+  arrange(desc(score), .by_group = TRUE) |>
+  mutate(climb_number = row_number()) |>
+  ungroup()
+
+#pivot wider
+boulders_wide <- boulders_ranked |>
+  filter(climb_number <= 10) |>
+  select(climber_slug, year, climb_number, score) |>
+  pivot_wider(
+    names_from = climb_number,
+    values_from = score,
+    names_prefix = "climb_"
+  )
+
+#grab yearly scores from clean dataset
+yearly_scores <- boulders_clean |>
+  select(climber_slug, year, year_total_score) |>
+  distinct()
+
+#add yearly scores to the dataset
+boulders_final <- boulders_wide |>
+  left_join(
+    yearly_scores,
+    by = c("climber_slug", "year")
+  )
+
+#add new column that tells how many logged climbs (10 just means at least 10)
+boulders_final <- boulders_final |>
+  mutate(
+    num_climbs = rowSums(!is.na(pick(climb_1:climb_10)))
+  )
+
+#add predictor variable (next year max)
+boulders_final <- boulders_final |>
+  group_by(climber_slug) |>
+  arrange(year, .by_group = TRUE) |>
+  mutate(
+    next_year = lead(year),
+    next_max_score = if_else(
+      next_year == year + 1,
+      lead(climb_1),
+      NA_real_
+    )
+  ) |>
+  ungroup() |>
+  select(-next_year)
+
+#get previous year max score too
+boulders_final <- boulders_final |>
+  group_by(climber_slug) |>
+  arrange(year, .by_group = TRUE) |>
+  mutate(
+    prev_year = lag(year),
+    prev_max_score = if_else(
+      prev_year == year - 1,
+      lag(climb_1),
+      NA_real_
+    )
+  ) |>
+  ungroup() |>
+  select(-prev_year)
+
+#make improvement variable
+boulders_final <- boulders_final |>
+  mutate(
+    improvement = climb_1 - prev_max_score
+  )
+
+
+
+boulders_final <- boulders_final |>
+  mutate(
+    num_max_climbs = rowSums(
+      pick(climb_1:climb_10) == climb_1,
+      na.rm = TRUE
+    )
+  )
+
+write.csv(boulders_final, "boulders_final.csv", row.names = FALSE)
+```
+
+```{r}
+boulders_final |> head(8)
+```
+
+## Limitations of the Dataset
+
+While very interesting, this dataset is also very limited which led to issues in creating effective models later on. I wanted to look at age as a possible predictor variable but there was no easy way to scrape age off 8a. The webscraping code that my professor helped generate ran very slowly as to get around bot protections. As such, only 100 unique climbers were able to be present in the dataset. This represents a very small percentage of the 35,000 climbers that have logged boulders on the 8a website. Also, most of these climbers were more highly ranked with several pro climbers in the mix like Jorge Diaz-Rullo and Austin Hoyt. This relatively small dataset compared with the total number of climbers using 8a means that the data is most likely biased and it led to the models I made having issues with overfitting.
+
+
+## Training-Test Split
+
+For the training-test split, I used an 80-20 split based on unique climbers rather than just climber-year pairings. Because individual climber’s years of bouldering are heavily associated, it was much more logical to split the data that way. I also removed all 2026 data because the next year's max climb is not available.
+
+```{r training_test_split, eval = T}
+boulders_model <- boulders_final |>
+  filter(!is.na(next_max_score))
+
+boulders_complete <- boulders_model |>
+  filter(num_climbs == 10)
+
+boulders_all <- boulders_model
+
+boulders_model |>
+  summarise(
+    total = n(),
+    improvement_available = sum(!is.na(improvement)),
+    improvement_missing = sum(is.na(improvement))
+  )
+climber_ids <- unique(boulders_model$climber_slug)
+
+set.seed(1)
+
+train_ids <- sample(
+  climber_ids,
+  size = floor(0.8 * length(climber_ids)),
+  replace = FALSE
+)
+
+boulders_train <- boulders_model |>
+  filter(climber_slug %in% train_ids)
+
+boulders_test <- boulders_model |>
+  filter(!climber_slug %in% train_ids)
+```
+
+## Unsupervised Learning
+
+To learn a little more about the data, I used k-means clustering on the dataset using my five predictor variables (max climb, year 8a score, number of climbs, number of max climbs, and improvement). To include improvement, I had to drop rows with NA as the improvement value. I didn’t learn too much from this clustering other than the three clusters were mostly based on the max climb. One interesting finding was that climbers with lower max climbs had both higher and more variable improvement. This showed that improvement might be an interesting predictor variable to include when making decision tree based models.
+```{r kmeans, fig.dim = c(6,4), echo = F}
+set.seed(1)
+
+km1 <- kmeans(boulders_final |> select(-climber_slug, -year, -next_max_score) |> drop_na(), centers = 3)
+
+boulders_final |> select(-climber_slug, -year, -next_max_score) |> drop_na() |>
+  mutate(clusters = km1$cluster) |>
+  ggplot(aes(x = climb_1, y = improvement, color = factor(clusters))) +
+  geom_point() +
+  theme_bw()
+```
+
+## Random Forest Models
+To start off, I created a baseline model to test the effectiveness of each model. My baseline model is to just simply predict that the climber will climb the same maximum grade the next year. Thus, climb_1 = next_year_max. Then I used the ranger function to create three random forests with the standard parameters. The first forest was trained only using the maximum climb variable, the second one was trained with all variables, and the third one was trained with all variables except for improvement to account for the missing improvement values. When testing these forests against my testing data (from the train-test split), I used the mean squared error as a metric for judging how effective a model performs. The MSE for the baseline model was 8742.515 while the best performing model (the random forest with all five variables) had a MSE of 4265.588. Although the random forest with all five variables was decently effective, the random forest with only the max grade was not far off from it with a MSE of 4273.198, almost identical to the best model. This implies that the model’s predictions are heavily based on the max grade variable with not much importance given to other variables even when trained on all five.
+
+```{r forests, eval = T, include = F}
+set.seed(1)
+
+forest1 <- ranger(next_max_score ~ climb_1 + year_total_score + num_climbs + num_max_climbs,
+                  data = boulders_train,
+                  importance = "permutation")
+
+forest_with_improvement <- ranger(next_max_score ~ climb_1 + year_total_score + num_climbs + num_max_climbs + improvement,
+                                  data = boulders_train,
+                                  importance = "permutation")
+
+
+
+forest_pred <- predict(forest1,
+                       data = boulders_test)$predictions
+
+forest_pred_with_improvements <- predict(forest_with_improvement,
+                                         data = boulders_test)$predictions
+
+boulders_test_forest1 <- boulders_test |>
+  mutate(predictions = forest_pred)
+
+forest_max_only <- ranger(
+  next_max_score ~ climb_1,
+  data = boulders_train
+)
+
+forest_max_pred <- predict(
+  forest_max_only,
+  data = boulders_test
+)$predictions
+
+forest_max_pred <- predict(
+  forest_max_only,
+  data = boulders_test
+)$predictions
+```
+
+
+## Gradient Boosted Model
+To compare with the random forest, I created a gradient boosted tree with several tuning parameters to see if it would outperform the random forest. Spoiler alert, it did not. The MSE was slightly higher than the random forest models at 4376.198.
+
+```{r gbm, eval = T, include = F}
+set.seed(1)
+
+grouped_folds <- groupKFold(
+  boulders_train$climber_slug,
+  k = 5
+)
+
+tuning_grid <- expand.grid(
+  n.trees = c(500, 1000, 1500, 2000),
+  interaction.depth = c(2, 3, 4, 5),
+  n.minobsinnode = c(5, 10, 15, 20),
+  shrinkage = c(0.005, 0.01, 0.02)
+)
+
+gradient_boosted_model <- train(
+  x = boulders_train |>
+    select(climb_1, year_total_score, num_climbs,
+           num_max_climbs, improvement),
+  
+  y = boulders_train |> pull(next_max_score),
+  
+  method = "gbm",
+  tuneGrid = tuning_grid,
+  verbose = FALSE,
+  
+  trControl = trainControl(
+    method = "cv",
+    number = 5,
+    index = grouped_folds
+  )
+)
+
+gradient_preds <- predict(
+  gradient_boosted_model,
+  newdata = boulders_test
+)
+```
+
+## Linear and Generalized Additive Models
+
+Although I created a baseline model, I wanted to see how much a simple linear regression model would fare compared to these complex algorithms. Using the max climb variable as the explanatory variable and the next year’s max climb as the response variable, I fit a linear model. It turns out that the linear model only performs slightly worse than the random forests. Lastly, I fit a generalized additive model to the data based on only the max climb variable which wound up being the most effective model.
+
+```{r gam, echo = F}
+linear_model <- lm(
+  next_max_score ~ climb_1,
+  data = boulders_train
+)
+
+linear_preds <- predict(
+  linear_model,
+  newdata = boulders_test
+)
+
+
+library(mgcv)
+
+gam_max_only <- gam(
+  next_max_score ~ s(climb_1),
+  data = boulders_train,
+  method = "REML"
+)
+
+gam_max_preds <- predict(
+  gam_max_only,
+  newdata = boulders_test
+)
+
+mean((gam_max_preds - boulders_test$next_max_score)^2)
+
+```
+
+
+
+
+## Comparing the models
+
+Looking at the charts below, it becomes clear why the generalized additive model trained on just that year’s hardest climb is the best predictor of the next year’s climb. The curved shape of the model makes it fit the trend better and it is able to capture more variation in climbs. It also has the lowest MSE but not by much. All of these models seem to be roughly equally as good at predicting next year’s hardest climb which is most likely due to the heavy emphasis that all these models place on using the current year’s max climb as a predictor. This is especially clear when looking at how a simple linear model is almost as good at prediction as the random forest. While I am disappointed that Occam’s Razor strikes again, it does help to keep things simple. But to answer my initial question, how hard will I climb next year. Since my current hardest 8a score is 1100 or V13, my GAM model predicts I will only climb a max score of 1100. Yay, another year stuck at V13. Hopefully, I will prove my model wrong and I will break my plateau!
+
+
+```{r ggplot, echo = F, fig.dim = c(6,4)}
+ggplot(boulders_train, aes(x = climb_1, y = next_max_score)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    color = "blue"
+  ) +
+  geom_smooth(
+    method = "gam",
+    formula = y ~ s(x),
+    method.args = list(method = "REML"),
+    se = FALSE,
+    color = "red"
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Linear Regression vs. GAM",
+    x = "Current Maximum Score",
+    y = "Next Year Maximum Score"
+  ) +
+  theme_bw()
+```
+
+```{r mse, echo = F, fig.dim = c(6,4)}
+baseline_pred <- boulders_test$climb_1
+
+model_results <- tibble(
+  model = c(
+    "Naive Baseline",
+    "RF: Max Grade Only",
+    "RF: Four Predictors",
+    "RF: With Improvement",
+    "Gradient Boosted",
+    "Linear Model",
+    "GAM"
+  ),
+  
+  mse = c(
+    mean((baseline_pred - boulders_test$next_max_score)^2),
+    mean((forest_max_pred - boulders_test$next_max_score)^2),
+    mean((forest_pred - boulders_test$next_max_score)^2),
+    mean((forest_pred_with_improvements - boulders_test$next_max_score)^2),
+    mean((gradient_preds - boulders_test$next_max_score)^2),
+    mean((linear_preds - boulders_test$next_max_score)^2),
+    mean((gam_max_preds - boulders_test$next_max_score)^2)
+  )
+) |>
+  mutate(
+    rmse = sqrt(mse),
+    pct_improvement = 100 * (1 - mse / mse[model == "Naive Baseline"])
+  )
+
+model_results |>
+  ggplot(aes(x = reorder(model, -mse), y = mse)) +
+  geom_col() +
+  theme_bw()
+
+```
+
+
+## Final Remarks
+
+
+So what next? Granted, the dataset I used was relatively small for statistical learning, so I would love to revisit this question with many more entries. A larger dataset means that these more advanced modes can look for more nuanced trends rather than just resorting to regression as was probably the case for most of them. Also it would be cool to look into somehow getting more predictor variables that are not related to logged climbs. Variables like age, height, weight, and maybe even hours of training could all be very useful and much less related than the variables I used in this project. Being honest, all of this work into looking into how hard boulders will be able to achieve has made me more motivated to train because while a statistical model may be interesting, the only way to improve at climbing is to just go climbing.,
+
+
+## Code
+
+```{r tidying_data, eval = F, tidy = T}
+```
+
+```{r kmeans, eval = F, tidy = T}
+```
+
+```{r forests, eval = F, tidy = T}
+```
+
+```{r gbm, eval = F, tidy = T}
+```
+
+```{r gam, eval = F, tidy = T}
+```
+
+```{r ggplot, eval = F, tidy = T}
+```
+
+```{r mse, eval = F, tidy = T}
+```
